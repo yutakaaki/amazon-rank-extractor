@@ -1,4 +1,7 @@
 import { chromium } from 'playwright';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   extractGenreRank,
   extractVolume,
@@ -13,6 +16,36 @@ const NAV_TIMEOUT = 30_000;
 const DELAY_MS = 2500;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ── 取得失敗の記録 ──
+// 一覧が読めなかった「その瞬間」のページを logs/blocked/ に保存する(原因調査用)。
+// 1回の実行で保存しすぎないよう上限を設ける。
+const FAIL_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'logs', 'blocked');
+const FAIL_SAVE_MAX = 6;
+let failSaved = 0;
+async function saveFailedPage(page, label) {
+  if (failSaved >= FAIL_SAVE_MAX) return;
+  failSaved++;
+  try {
+    mkdirSync(FAIL_DIR, { recursive: true });
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    const base = join(FAIL_DIR, `${stamp}_${label}`);
+    await page.screenshot({ path: `${base}.png` }).catch(() => {});
+    writeFileSync(`${base}.html`, await page.content(), 'utf8');
+    const info = await page.evaluate(() => ({
+      title: document.title,
+      url: location.href,
+      readyState: document.readyState,
+      bodyLength: (document.body?.innerText || '').length,
+    }));
+    writeFileSync(`${base}.json`, JSON.stringify(info, null, 2), 'utf8');
+    console.warn(`[warn] 一覧が読めなかったページを保存: ${base}.png (タイトル: ${info.title})`);
+  } catch (e) {
+    console.warn('[warn] 失敗ページの保存に失敗: ' + (e.message || e));
+  }
+}
 
 export async function createBrowser({ headless = true } = {}) {
   // --no-sandbox 等はCI(Linux)で必要になることがある。macではほぼ無害。
@@ -55,6 +88,30 @@ export async function collectFromSearch(context, searchBase, startPage, endPage)
   return [...found.keys()].map((asin) => `https://www.amazon.co.jp/dp/${asin}`);
 }
 
+// ランキングページ1枚を開いて {badge, asin} の一覧を返す。
+async function readRankingPage(page, url) {
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.zg-bdg-text', { timeout: 8000 }).catch(() => {});
+  await page.evaluate(async () => {
+    const step = 600;
+    for (let y = 0; y < document.body.scrollHeight; y += step) {
+      window.scrollTo(0, y);
+      await new Promise((r) => setTimeout(r, 120));
+    }
+  });
+  await sleep(500);
+  return page.$$eval('div[id^=gridItemRoot], div.zg-grid-general-faceout', (els) =>
+    els.map((e) => {
+      const badge = (e.querySelector('.zg-bdg-text') || {}).textContent || '';
+      const a = e.querySelector('a[href*="/dp/"]');
+      const asin = a ? (a.getAttribute('href').match(/\/dp\/([A-Z0-9]{10})/) || [])[1] : null;
+      return { badge, asin };
+    })
+  );
+}
+
+const hasRankingItems = (pairs) => pairs.some((p) => p.asin && /\d/.test(p.badge));
+
 // 公開コミック売れ筋ランキング(1〜200位)から asin -> 順位 のMapを作る。
 // 本日発売リストで順位が「—」になった本(商品ページで順位を読めなかった本)を、
 // 公開ランキング側の正確な順位で補正するために使う。TOP5判定の精度向上用。
@@ -66,30 +123,22 @@ export async function fetchComicBestsellerRanks(context, { maxPages = 4 } = {}) 
     for (let pg = 1; pg <= maxPages; pg++) {
       const url = pg === 1 ? base : `${base}?pg=${pg}`;
       try {
-        await page.goto(url, { waitUntil: 'domcontentloaded' });
-        await page
-          .waitForSelector('.zg-bdg-text', { timeout: 8000 })
-          .catch(() => {});
-        await page.evaluate(async () => {
-          const step = 600;
-          for (let y = 0; y < document.body.scrollHeight; y += step) {
-            window.scrollTo(0, y);
-            await new Promise((r) => setTimeout(r, 120));
+        let pairs = await readRankingPage(page, url);
+        // ページは開けたのに一覧が読めないことがある(2026-11〜)。
+        // その瞬間のページを記録し、新しいページで開き直して読み直す。
+        if (!hasRankingItems(pairs)) {
+          await saveFailedPage(page, `ranking_pg${pg}`);
+          const fresh = await context.newPage();
+          try {
+            pairs = await readRankingPage(fresh, url);
+          } finally {
+            await fresh.close();
           }
-        });
-        await sleep(500);
-        const pairs = await page.$$eval(
-          'div[id^=gridItemRoot], div.zg-grid-general-faceout',
-          (els) =>
-            els.map((e) => {
-              const badge = (e.querySelector('.zg-bdg-text') || {}).textContent || '';
-              const a = e.querySelector('a[href*="/dp/"]');
-              const asin = a
-                ? (a.getAttribute('href').match(/\/dp\/([A-Z0-9]{10})/) || [])[1]
-                : null;
-              return { badge, asin };
-            })
-        );
+          console.warn(
+            `[warn] 公開ランキング pg=${pg} が読めず、開き直して再取得: ` +
+              `${pairs.filter((p) => p.asin).length}件`
+          );
+        }
         for (const { badge, asin } of pairs) {
           const m = String(badge).match(/#?(\d+)/);
           if (asin && m && !map.has(asin)) map.set(asin, parseInt(m[1], 10));
@@ -116,19 +165,19 @@ function toDateSortedBase(searchBase) {
 
 // 検索ページを開き、遅延読み込みのカードを下までスクロールして全件読み込ませてから
 // 各商品カードの {asin, text} を返す。取りこぼし(=読み込み前に取得)を防ぐ。
-async function loadSearchCards(page, base, pg) {
-  // 一時的な遅延・失敗に備えて数回リトライ。全滅したら空配列を返す(全体は止めない)。
+async function readSearchPage(page, url, pg) {
+  // 一時的な遅延・失敗に備えて数回リトライ。全滅したら null を返す(全体は止めない)。
   let loaded = false;
   for (let attempt = 1; attempt <= 3 && !loaded; attempt++) {
     try {
-      await page.goto(`${base}&page=${pg}`, { waitUntil: 'domcontentloaded' });
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
       loaded = true;
     } catch (e) {
       console.warn(`[warn] page=${pg} 読み込み失敗(${attempt}/3): ${e.message}`);
       if (attempt < 3) await sleep(3000);
     }
   }
-  if (!loaded) return [];
+  if (!loaded) return null;
   // 結果コンテナの出現を待つ(無ければタイムアウトしても続行)
   await page
     .waitForSelector('div.s-main-slot div[data-asin]', { timeout: 8000 })
@@ -148,6 +197,32 @@ async function loadSearchCards(page, base, pg) {
       .filter((e) => (e.getAttribute('data-asin') || '').length === 10)
       .map((e) => ({ asin: e.getAttribute('data-asin'), text: e.innerText }))
   );
+}
+
+// 結果の末尾を超えたページ(=正常な0件)かどうか。
+async function isNoResultsPage(page) {
+  const text = await page
+    .evaluate(() => (document.querySelector('div.s-main-slot') || document.body)?.innerText || '')
+    .catch(() => '');
+  return text.includes('一致する結果がありません');
+}
+
+async function loadSearchCards(page, base, pg) {
+  const url = `${base}&page=${pg}`;
+  const items = await readSearchPage(page, url, pg);
+  if (items == null) return [];
+  if (items.length > 0 || (await isNoResultsPage(page))) return items;
+  // ページは開けたのに一覧が読めない(2026-11〜の症状)。
+  // その瞬間のページを記録し、新しいページで開き直して読み直す。
+  await saveFailedPage(page, `search_p${pg}`);
+  const fresh = await page.context().newPage();
+  try {
+    const again = (await readSearchPage(fresh, url, pg)) || [];
+    console.warn(`[warn] 検索 page=${pg} が読めず、開き直して再取得: ${again.length}件`);
+    return again;
+  } finally {
+    await fresh.close();
+  }
 }
 
 // 指定ページの先頭商品の発売日(YYYY-MM-DD)を返す。商品が無ければ null。

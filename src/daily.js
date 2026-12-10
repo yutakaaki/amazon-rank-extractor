@@ -242,9 +242,8 @@ async function main() {
 
   console.log(`[daily] ${date} ${tag} ${GENRE} の抽出を開始`);
 
-  // Amazonがときどき中身のないページを返す(ロボット判定とみられる。2026-11-13〜)。
-  // 公開ランキングが0件ならその回は失敗とみなし、時間をおいて取り直す。
-  // (土日など本当に発売が無い日でも、公開ランキングは取れるので区別できる)
+  // ページは開けるのに一覧が読めないことがある(2026-11-13〜。ロボット判定ではない)。
+  // 公開ランキングか本日発売の候補が0件ならその回は失敗とみなし、時間をおいて取り直す。
   let records = [];
   let bestsellerRanks = new Map();
   for (let attempt = 1; attempt <= 1 + BLOCK_RETRIES; attempt++) {
@@ -254,15 +253,18 @@ async function main() {
       records = got.records;
       bestsellerRanks = got.bestsellerRanks;
     }
-    if (bestsellerRanks.size > 0) break;
+    // 公開ランキングと本日発売の候補の両方が取れたら成功。
+    // (候補0件は読み取り失敗のことがある。土日など本当に発売が無い日は、
+    //  やり直しても0件のまま最後まで進むだけなので害はない)
+    if (bestsellerRanks.size > 0 && records.length > 0) break;
     if (attempt <= BLOCK_RETRIES) {
       console.warn(
-        `[daily] 公開ランキングが0件(Amazonの一時的な拒否とみられる)。` +
+        `[daily] ${bestsellerRanks.size === 0 ? '公開ランキング' : '本日発売の候補'}が0件(読み取り失敗の可能性)。` +
           `${BLOCK_RETRY_WAIT_MIN}分後にやり直します(${attempt}/${BLOCK_RETRIES})`
       );
       await new Promise((r) => setTimeout(r, BLOCK_RETRY_WAIT_MIN * 60 * 1000));
     } else {
-      console.warn('[daily] やり直しても公開ランキングが取れませんでした。');
+      console.warn('[daily] やり直しても取れませんでした。');
     }
   }
 
