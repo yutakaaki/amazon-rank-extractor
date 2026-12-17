@@ -114,18 +114,15 @@ function postsOf(asin){ return (DATA.postsByAsin||{})[asin] || []; }
 async function boot(){
   try { DATA = await (await fetch('./xtop5.json?_='+Date.now())).json(); }
   catch(e){ document.getElementById('head').textContent='ドラフトがまだありません（夕方の実行後に生成されます）。'; return; }
-  if (DATA.blocked) {
-    document.getElementById('head').textContent =
-      `${DATA.date} の夕方は取得できませんでした（Amazonのロボット確認画面が出たため）。`;
-    return;
-  }
   MANUAL = loadManual();
   const auto = (DATA.top5||[]).map(t=>t.asin);
   const saved = load();
   SEL = (saved && saved.length) ? saved.filter(a=>itemOf(a)) : auto;
   bindManualForm();
-  document.getElementById('head').textContent =
-    `${DATA.date} 時点 ・ 生成 ${new Date(DATA.generatedAt).toLocaleString('ja-JP')}`;
+  // 取得できなかった日も、手動追加だけで投稿を作れるように画面は通常どおり動かす
+  document.getElementById('head').textContent = DATA.blocked
+    ? `${DATA.date} の夕方は取得できませんでした（Amazonのロボット確認画面が出たため）。下の「作品を手動で追加」から作れます。`
+    : `${DATA.date} 時点 ・ 生成 ${new Date(DATA.generatedAt).toLocaleString('ja-JP')}`;
   render();
 }
 
