@@ -62,25 +62,37 @@ async function load() {
     '更新: ' + new Date(DATA.generatedAt).toLocaleString('ja-JP');
   const sel = document.getElementById('day');
   sel.innerHTML = DATA.days
-    .map((d) => `<option value="${d.date}">${d.date}${d.hasComparison ? '' : '（朝のみ）'}</option>`)
+    .map((d) => `<option value="${d.date}">${d.date}${dayNote(d)}</option>`)
     .join('');
   sel.onchange = () => selectDay(sel.value);
   if (DATA.days.length) selectDay(DATA.days[0].date);
   else document.getElementById('summary').textContent = 'まだデータがありません。';
 }
 
+// 日付の横に付ける注記
+function dayNote(d) {
+  if (d.morningBlocked && d.eveningBlocked) return '（取得できず）';
+  if (d.morningBlocked) return '（朝は取得できず）';
+  if (d.eveningBlocked) return '（夕方は取得できず）';
+  if (d.hasComparison) return '';
+  if (!(d.eveningList || []).length) return '（朝のみ）';
+  if (!(d.morningList || []).length) return '（夕方のみ）';
+  return '（比較なし）';
+}
+const BLOCKED_MSG = '取得できませんでした（Amazonのロボット確認画面が出たため）。';
+
 let CUR = null; // 現在の日データ
 function selectDay(date) {
   CUR = DATA.days.find((x) => x.date === date);
   document.getElementById('summary').innerHTML =
-    `<span class="pill">6時 ランク有 ${CUR.morningCount}件</span>` +
-    `<span class="pill">18時 ランク有 ${CUR.eveningCount}件</span>` +
+    `<span class="pill">6時 ${CUR.morningBlocked ? '取得できず' : `ランク有 ${CUR.morningCount}件`}</span>` +
+    `<span class="pill">18時 ${CUR.eveningBlocked ? '取得できず' : `ランク有 ${CUR.eveningCount}件`}</span>` +
     `<span class="pill">比較 ${CUR.comparison.length}件</span>`;
   // 表示できるビューを判定（比較 > 6:00 > 18:00 の優先で初期選択）
   const views = [];
   if (CUR.comparison.length) views.push('cmp');
-  if ((CUR.morningList || []).length) views.push('am');
-  if ((CUR.eveningList || []).length) views.push('pm');
+  if ((CUR.morningList || []).length || CUR.morningBlocked) views.push('am');
+  if ((CUR.eveningList || []).length || CUR.eveningBlocked) views.push('pm');
   const labels = { cmp: '朝→夕 比較', am: '6:00 リスト', pm: '18:00 リスト' };
   const seg = document.getElementById('seg');
   seg.innerHTML = ['cmp', 'am', 'pm']
@@ -127,7 +139,8 @@ function renderView(view) {
   if (!list || !list.length) {
     tbl.innerHTML = '';
     empty.style.display = '';
-    empty.textContent = 'この時間帯の集計はまだありません。';
+    const blocked = view === 'am' ? CUR.morningBlocked : CUR.eveningBlocked;
+    empty.textContent = blocked ? BLOCKED_MSG : 'この時間帯の集計はまだありません。';
     return;
   }
   const head = '<tr><th class="num">順位</th><th>タイトル</th><th>巻</th></tr>';

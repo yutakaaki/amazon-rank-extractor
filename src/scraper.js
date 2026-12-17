@@ -47,6 +47,24 @@ async function saveFailedPage(page, label) {
   }
 }
 
+// ── ロボット確認画面の検出 ──
+// Amazonが「私は人間です」の確認画面(/checkpoint/ など)を出したら、自動アクセスを
+// 断られているということ。突破も開き直しもせず、その回の取得を打ち切る。
+export class CheckpointError extends Error {
+  constructor(label) {
+    super(`Amazonのロボット確認画面が表示されました (${label})`);
+    this.name = 'CheckpointError';
+  }
+}
+export function isCheckpointUrl(url) {
+  return /\/(checkpoint|errors\/validateCaptcha)(\/|\?|$)/.test(String(url));
+}
+async function assertNotCheckpoint(page, label) {
+  if (!isCheckpointUrl(page.url())) return;
+  await saveFailedPage(page, label);
+  throw new CheckpointError(label);
+}
+
 export async function createBrowser({ headless = true } = {}) {
   // --no-sandbox 等はCI(Linux)で必要になることがある。macではほぼ無害。
   const browser = await chromium.launch({
@@ -78,6 +96,7 @@ export async function collectFromSearch(context, searchBase, startPage, endPage)
           if (!found.has(it.asin)) found.set(it.asin, pg);
         }
       } catch (e) {
+        if (e instanceof CheckpointError) throw e;
         console.warn(`[warn] 検索ページ取得に失敗: page=${pg} (${e.message})`);
       }
       await sleep(DELAY_MS);
@@ -89,9 +108,11 @@ export async function collectFromSearch(context, searchBase, startPage, endPage)
 }
 
 // ランキングページ1枚を開いて {badge, asin} の一覧を返す。
-async function readRankingPage(page, url) {
+async function readRankingPage(page, url, label) {
   await page.goto(url, { waitUntil: 'domcontentloaded' });
+  await assertNotCheckpoint(page, label);
   await page.waitForSelector('.zg-bdg-text', { timeout: 8000 }).catch(() => {});
+  await assertNotCheckpoint(page, label);
   await page.evaluate(async () => {
     const step = 600;
     for (let y = 0; y < document.body.scrollHeight; y += step) {
@@ -112,10 +133,10 @@ async function readRankingPage(page, url) {
 
 const hasRankingItems = (pairs) => pairs.some((p) => p.asin && /\d/.test(p.badge));
 
-// 公開コミック売れ筋ランキング(1〜200位)から asin -> 順位 のMapを作る。
+// 公開コミック売れ筋ランキング(1〜100位。3ページ目以降は存在しない)から asin -> 順位 のMapを作る。
 // 本日発売リストで順位が「—」になった本(商品ページで順位を読めなかった本)を、
 // 公開ランキング側の正確な順位で補正するために使う。TOP5判定の精度向上用。
-export async function fetchComicBestsellerRanks(context, { maxPages = 4 } = {}) {
+export async function fetchComicBestsellerRanks(context, { maxPages = 2 } = {}) {
   const base = 'https://www.amazon.co.jp/gp/bestsellers/books/2278488051';
   const map = new Map(); // asin -> rank
   const page = await context.newPage();
@@ -123,27 +144,17 @@ export async function fetchComicBestsellerRanks(context, { maxPages = 4 } = {}) 
     for (let pg = 1; pg <= maxPages; pg++) {
       const url = pg === 1 ? base : `${base}?pg=${pg}`;
       try {
-        let pairs = await readRankingPage(page, url);
-        // ページは開けたのに一覧が読めないことがある(2026-11〜)。
-        // その瞬間のページを記録し、新しいページで開き直して読み直す。
+        const pairs = await readRankingPage(page, url, `ranking_pg${pg}`);
         if (!hasRankingItems(pairs)) {
           await saveFailedPage(page, `ranking_pg${pg}`);
-          const fresh = await context.newPage();
-          try {
-            pairs = await readRankingPage(fresh, url);
-          } finally {
-            await fresh.close();
-          }
-          console.warn(
-            `[warn] 公開ランキング pg=${pg} が読めず、開き直して再取得: ` +
-              `${pairs.filter((p) => p.asin).length}件`
-          );
+          console.warn(`[warn] 公開ランキング pg=${pg} の一覧が読めませんでした`);
         }
         for (const { badge, asin } of pairs) {
           const m = String(badge).match(/#?(\d+)/);
           if (asin && m && !map.has(asin)) map.set(asin, parseInt(m[1], 10));
         }
       } catch (e) {
+        if (e instanceof CheckpointError) throw e;
         console.warn(`[warn] 公開ランキング取得失敗 pg=${pg}: ${e.message}`);
       }
       await sleep(DELAY_MS);
@@ -178,10 +189,12 @@ async function readSearchPage(page, url, pg) {
     }
   }
   if (!loaded) return null;
+  await assertNotCheckpoint(page, `search_p${pg}`);
   // 結果コンテナの出現を待つ(無ければタイムアウトしても続行)
   await page
     .waitForSelector('div.s-main-slot div[data-asin]', { timeout: 8000 })
     .catch(() => {});
+  await assertNotCheckpoint(page, `search_p${pg}`);
   // 段階的にスクロールして遅延読み込みを発火させる
   await page.evaluate(async () => {
     const step = 700;
@@ -212,17 +225,9 @@ async function loadSearchCards(page, base, pg) {
   const items = await readSearchPage(page, url, pg);
   if (items == null) return [];
   if (items.length > 0 || (await isNoResultsPage(page))) return items;
-  // ページは開けたのに一覧が読めない(2026-11〜の症状)。
-  // その瞬間のページを記録し、新しいページで開き直して読み直す。
   await saveFailedPage(page, `search_p${pg}`);
-  const fresh = await page.context().newPage();
-  try {
-    const again = (await readSearchPage(fresh, url, pg)) || [];
-    console.warn(`[warn] 検索 page=${pg} が読めず、開き直して再取得: ${again.length}件`);
-    return again;
-  } finally {
-    await fresh.close();
-  }
+  console.warn(`[warn] 検索 page=${pg} の一覧が読めませんでした`);
+  return [];
 }
 
 // 指定ページの先頭商品の発売日(YYYY-MM-DD)を返す。商品が無ければ null。
@@ -325,6 +330,7 @@ export async function scrapeProduct(context, url, genreLabel, { requireRank = tr
   const page = await context.newPage();
   try {
     await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await assertNotCheckpoint(page, 'product');
 
     // 登録情報ブロック(複数のレイアウトに対応)
     const detailText = await page.evaluate(() => {
@@ -361,6 +367,7 @@ export async function scrapeProduct(context, url, genreLabel, { requireRank = tr
       releaseDate,
     };
   } catch (e) {
+    if (e instanceof CheckpointError) throw e;
     console.warn(`[warn] 商品ページ取得に失敗: ${url} (${e.message})`);
     return null;
   } finally {

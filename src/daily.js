@@ -20,6 +20,7 @@ import {
   collectByDate,
   scrapeProduct,
   fetchComicBestsellerRanks,
+  CheckpointError,
 } from './scraper.js';
 import { buildXTop5, buildPool } from './xdraft.js';
 import { extractVolume } from './parse.js';
@@ -30,6 +31,8 @@ const ROOT = resolve(__dirname, '..');
 const SNAP_DIR = join(ROOT, 'snapshots');
 const RESULTS_DIR = join(ROOT, 'results');
 const DOCS_DIR = join(ROOT, 'docs'); // GitHub Pages 公開用
+
+const STATUS_PATH = join(DOCS_DIR, 'fetch-status.json'); // 取得できなかった回の記録
 
 const DIGEST_DAYS = 30; // ダイジェストに残す日数
 
@@ -104,8 +107,8 @@ async function waitForNetwork({ maxWaitMs = 60 * 60 * 1000 } = {}) {
 }
 
 // Amazonから1回ぶん取得する(本日発売の候補 + 公開ランキング + 取りこぼし救済)。
-// ランキングが0件(=Amazonが空のページを返した)なら、診断用に画面を logs/ に保存する。
-async function fetchOnce(date, stamp, tag, attempt) {
+// ロボット確認画面が出たら CheckpointError を投げる(途中まで取れた分は使わない)。
+async function fetchOnce(date) {
   const { browser, context } = await createBrowser({ headless: true });
   const records = [];
   let bestsellerRanks = new Map();
@@ -170,30 +173,57 @@ async function fetchOnce(date, stamp, tag, attempt) {
       }
       console.log(`[daily] 救済した本日発売: ${recovered} 件`);
     }
-    if (bestsellerRanks.size === 0) await saveBlockedPage(context, stamp, tag, attempt);
   } finally {
     await browser.close();
   }
   return { records, bestsellerRanks };
 }
 
-// 取得失敗時のAmazonの画面(ロボット確認画面など)を保存する。原因の確認用。
-async function saveBlockedPage(context, stamp, tag, attempt) {
+// 取得できなかった回を docs/fetch-status.json に記録する(公開ページの表示用)。
+// blocked=false なら記録を消す(取り直しに成功した場合)。
+function readStatus() {
   try {
-    const page = await context.newPage();
-    await page.goto('https://www.amazon.co.jp/gp/bestsellers/books/2278488051', {
-      waitUntil: 'domcontentloaded',
-    });
-    const dir = join(ROOT, 'logs', 'blocked');
-    mkdirSync(dir, { recursive: true });
-    const base = join(dir, `${stamp}_${tag}_${attempt}`);
-    await page.screenshot({ path: `${base}.png`, fullPage: false });
-    writeFileSync(`${base}.html`, await page.content(), 'utf8');
-    console.log(`[daily] 取得失敗時の画面を保存: ${base}.png (タイトル: ${await page.title()})`);
-    await page.close();
-  } catch (e) {
-    console.warn('[daily] 失敗画面の保存に失敗: ' + (e.message || e));
+    return JSON.parse(readFileSync(STATUS_PATH, 'utf8'));
+  } catch {
+    return {};
   }
+}
+function setBlocked(date, tag, blocked) {
+  const status = readStatus();
+  const key = `${date}_${tag}`;
+  if (blocked) status[key] = { reason: 'checkpoint', at: new Date().toISOString() };
+  else if (key in status) delete status[key];
+  else return;
+  mkdirSync(DOCS_DIR, { recursive: true });
+  writeFileSync(STATUS_PATH, JSON.stringify(status, null, 2), 'utf8');
+}
+
+// ロボット確認画面で止められた回の後始末。やり直しはせず、
+// 「取得できませんでした」を公開して終わる。
+function finishBlocked(date, tag) {
+  console.error(
+    '[daily] Amazonのロボット確認画面が出たため、この回の取得を中止しました(やり直しはしません)。'
+  );
+  setBlocked(date, tag, true);
+  if (tag === EVENING) {
+    writeFileSync(
+      join(DOCS_DIR, 'xtop5.json'),
+      JSON.stringify({
+        date,
+        generatedAt: new Date().toISOString(),
+        blocked: true,
+        top5: [],
+        pool: [],
+        postsByAsin: {},
+        loginRequired: false,
+      }),
+      'utf8'
+    );
+  }
+  buildDigest();
+  pushResults(`${date} ${tag} 取得できず`);
+  rearmWake(tag);
+  process.exitCode = 1;
 }
 
 async function main() {
@@ -242,12 +272,20 @@ async function main() {
 
   console.log(`[daily] ${date} ${tag} ${GENRE} の抽出を開始`);
 
-  // ページは開けるのに一覧が読めないことがある(2026-11-13〜。ロボット判定ではない)。
-  // 公開ランキングか本日発売の候補が0件ならその回は失敗とみなし、時間をおいて取り直す。
+  // 公開ランキングか本日発売の候補が0件なら、時間をおいて取り直す。
+  // ただしロボット確認画面が出た場合は、やり直さずにその回を終える。
   let records = [];
   let bestsellerRanks = new Map();
   for (let attempt = 1; attempt <= 1 + BLOCK_RETRIES; attempt++) {
-    const got = await fetchOnce(date, stamp, tag, attempt);
+    let got;
+    try {
+      got = await fetchOnce(date);
+    } catch (e) {
+      if (!(e instanceof CheckpointError)) throw e;
+      console.error(`[daily] ${e.message}`);
+      finishBlocked(date, tag);
+      return;
+    }
     // 取れた量が多い方を残す(やり直しで悪化した場合に備える)
     if (got.records.length + got.bestsellerRanks.size >= records.length + bestsellerRanks.size) {
       records = got.records;
@@ -283,6 +321,8 @@ async function main() {
     process.exitCode = 1;
     return;
   }
+
+  setBlocked(date, tag, false);
 
   // スナップショット(突き合わせ用)
   writeFileSync(snapPath, JSON.stringify({ genre: GENRE, date, tag, records }, null, 2), 'utf8');
@@ -504,6 +544,13 @@ export function buildDigest() {
     byDate.set(date, entry);
   }
 
+  // 取得できなかった回(データが1件も無い日も一覧に出す)
+  const status = readStatus();
+  for (const key of Object.keys(status)) {
+    const date = key.split('_')[0];
+    if (!byDate.has(date)) byDate.set(date, {});
+  }
+
   const days = [...byDate.entries()]
     .sort((a, b) => (a[0] < b[0] ? 1 : -1)) // 新しい日付が先頭
     .slice(0, DIGEST_DAYS)
@@ -516,6 +563,8 @@ export function buildDigest() {
         date,
         morningCount: morning.filter((r) => r.rank != null).length,
         eveningCount: evening.filter((r) => r.rank != null).length,
+        morningBlocked: `${date}_${MORNING}` in status,
+        eveningBlocked: `${date}_${EVENING}` in status,
         hasComparison: comparison.length > 0,
         comparison,
         morningList: toList(morning),
