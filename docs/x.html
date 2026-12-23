@@ -59,10 +59,23 @@
   公式告知が見つからない順位は<b>保留</b>を推奨します。<br>
   <b>選出を変えたい場合</b>は「この作品を外す」→ 下の候補一覧から「追加」で差し替えできます。
 </div>
+<h2>まとめて貼り付け</h2>
+<div class="muted">
+  Amazonの作品ページのリンクと「○位」（コミックの順位）を、まとめて貼って「まとめて作る」を押してください。
+  リンクの次の行に順位を書く形で、何作品でも貼れます。並べ替えは不要です。<br>
+  1000位以内・1〜10巻の作品から上位5作を選びます。3作品に満たない日は「投稿なし」と表示します。
+</div>
+<div class="card">
+  <textarea id="bulk" placeholder="https://www.amazon.co.jp/作品名-4-モーニングKC-作者/dp/4065461596&#10;150位&#10;https://www.amazon.co.jp/…/dp/…&#10;278位"></textarea>
+  <div class="btns">
+    <button class="btn primary" id="bulkGo">まとめて作る</button>
+    <button class="btn ghost" id="bulkClear">貼り付け欄を空にする</button>
+  </div>
+  <div id="bulkResult"></div>
+</div>
+
 <div id="list"></div>
-<p class="muted">本日分が出ていない時は、Macで
-  <code>amazon-rank-extractor/scripts/run-now.command</code> をダブルクリックして取り直してください。<br>
-  （Amazonがクラウド経由の検索を拒否するため、取得はMacからのみ可能です）</p>
+<p class="muted">Amazonの自動取得は停止中です。作品ページで順位を確かめて、上の「まとめて貼り付け」から作ってください。</p>
 
 <h2>差し替え候補（18時時点・巻1〜10）<span id="reset"></span></h2>
 <div class="muted" id="poolnote"></div>
@@ -111,17 +124,30 @@ function tweetText(circled, title){ return `【${jpDate(DATA.date)}時点】\n�
 function itemOf(asin){ return allItems().find(p=>p.asin===asin); }
 function postsOf(asin){ return (DATA.postsByAsin||{})[asin] || []; }
 
+function todayStr(){
+  const d=new Date(), p=n=>String(n).padStart(2,'0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+}
+
 async function boot(){
   try { DATA = await (await fetch('./xtop5.json?_='+Date.now())).json(); }
-  catch(e){ document.getElementById('head').textContent='ドラフトがまだありません（夕方の実行後に生成されます）。'; return; }
+  catch(e){ DATA = null; }
+  // 自動取得のデータが今日の分でなければ、今日の日付の空のドラフトから始める
+  // (投稿文の日付が古い日にならないように)
+  if (!DATA || DATA.date !== todayStr()) {
+    DATA = { date: todayStr(), generatedAt: new Date().toISOString(), top5: [], pool: [], postsByAsin: {}, loginRequired: false, noAuto: true };
+  }
+  bindBulk();
   MANUAL = loadManual();
   const auto = (DATA.top5||[]).map(t=>t.asin);
   const saved = load();
   SEL = (saved && saved.length) ? saved.filter(a=>itemOf(a)) : auto;
   bindManualForm();
   // 取得できなかった日も、手動追加だけで投稿を作れるように画面は通常どおり動かす
-  document.getElementById('head').textContent = DATA.blocked
-    ? `${DATA.date} の夕方は取得できませんでした（Amazonのロボット確認画面が出たため）。下の「作品を手動で追加」から作れます。`
+  document.getElementById('head').textContent = DATA.noAuto
+    ? `${jpDate(DATA.date)}分 ・ 自動取得のデータはありません。下の「まとめて貼り付け」から作れます。`
+    : DATA.blocked
+    ? `${DATA.date} の夕方は取得できませんでした（Amazonのロボット確認画面が出たため）。下の「まとめて貼り付け」から作れます。`
     : `${DATA.date} 時点 ・ 生成 ${new Date(DATA.generatedAt).toLocaleString('ja-JP')}`;
   render();
 }
@@ -142,7 +168,7 @@ function render(){
   const withNo = items.map((it,i)=>({it, no:CIRCLED[i]||'', idx:i}));
   document.getElementById('list').innerHTML =
     [...withNo].reverse().map(cardHtml).join('') ||
-    '<div class="warnbox">選出が空です。下の候補一覧から追加してください。</div>';
+    '<div class="warnbox">選出が空です。上の「まとめて貼り付け」から作ってください。</div>';
   withNo.forEach(w=>bind(w));
 
   // 候補一覧
@@ -299,6 +325,122 @@ function bindManualForm(){
     document.getElementById('mUrl').value='';
     render();
     alert('候補に追加しました。下の一覧から「追加」でTOP5に入れられます。');
+  };
+}
+
+// ── まとめて貼り付け ──
+// Amazonのリンクから題名・巻数・レーベルを読み取る。
+// リンクの題名部分は空白や記号が「-」に置き換わっているため、
+// 「題名-巻数-レーベル-作者」の並びとみなして組み立て直す(記号は失われる)。
+const LABEL_RE = /(KC|ＫＣ|コミック|COMICS|Comics|comics|シリーズ|ブックス|BOOKS|Books|文庫|ノベル)/;
+function fromAmazonUrl(url){
+  const m = url.match(/amazon\.co\.jp\/(?:([^\/?#]+)\/)?(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
+  if (!m) return { asin: null, base: '', vol: null, title: '' };
+  const asin = m[2].toUpperCase();
+  let slug = m[1] || '';
+  try { slug = decodeURIComponent(slug); } catch(e) {}
+  const tk = slug.split('-').map(t=>t.trim()).filter(Boolean);
+  if (!tk.length) return { asin, base: '', vol: null, title: '' };
+  let vi = -1;
+  for (let i = 1; i < tk.length; i++) if (/^[0-9０-９]{1,4}$/.test(tk[i])) { vi = i; break; }
+  if (vi < 0) { const t = tk.join(' '); return { asin, base: t, vol: guessVolume(t), title: t }; }
+  const base = tk.slice(0, vi).join(' ');
+  const vol = parseInt(tk[vi].replace(/[０-９]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0)),10);
+  const after = tk.slice(vi+1);
+  let last = -1;
+  after.forEach((t,i)=>{ if (LABEL_RE.test(t)) last = i; });
+  const label = after.slice(0, last+1).join(' ');
+  return { asin, base, vol, title: `${base} ${vol}` + (label ? ` (${label})` : '') };
+}
+function toNum(s){ return parseInt(String(s).replace(/[０-９]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0)).replace(/[,，]/g,''),10); }
+
+// 貼り付けた文章を作品ごとに分ける。
+// リンクの行で1作品が始まり、その行か次の行の「○位」を順位とみなす。
+// リンクの無い「作品名 ○位」の行も1作品として扱う。
+function parseBulk(text){
+  const items = []; let last = null;
+  for (const raw of String(text).split(/\r?\n/)) {
+    let line = raw.trim(); if (!line) continue;
+    const um = line.match(/https?:\/\/\S+/);
+    if (um) line = line.replace(um[0], ' ');
+    const rm = line.match(/([0-9０-９][0-9０-９,，]*)\s*位/);
+    const rank = rm ? toNum(rm[1]) : null;
+    if (rm) line = line.replace(rm[0], ' ');
+    const rest = line.replace(/(コミック|売れ筋ランキング|Amazon)/g,' ').replace(/[:：\-—]/g,' ').replace(/\s+/g,' ').trim();
+    if (um) {
+      const u = fromAmazonUrl(um[0]);
+      last = { url: um[0], ...u, rank };
+      if (!last.title && rest) { last.title = rest; last.base = rest; last.vol = guessVolume(rest); }
+      items.push(last);
+    } else if (rank != null) {
+      if (last && last.url && last.rank == null) {
+        last.rank = rank;
+        if (!last.title && rest) { last.title = rest; last.base = rest; last.vol = guessVolume(rest); }
+      } else {
+        last = { url: null, asin: null, base: rest, vol: guessVolume(rest), title: rest, rank };
+        items.push(last);
+      }
+    }
+  }
+  return items;
+}
+
+function xSearchUrl(base, vol){
+  // 長い題名は「、」「。」や空白の手前までに縮める(告知ポストは略称で書かれることが多い)
+  let b = String(base||'');
+  if (b.length > 15) { const m = b.match(/^(.{4,}?)[、。！？!?\s～~]/); if (m) b = m[1]; }
+  base = b;
+  return 'https://x.com/search?q=' + enc(`${base}${vol!=null?' '+vol:''} 発売`) + '&f=live';
+}
+
+function bindBulk(){
+  const go = document.getElementById('bulkGo'); if (!go) return;
+  document.getElementById('bulkClear').onclick = () => {
+    document.getElementById('bulk').value = '';
+    document.getElementById('bulkResult').innerHTML = '';
+  };
+  go.onclick = () => {
+    const items = parseBulk(document.getElementById('bulk').value);
+    const out = document.getElementById('bulkResult');
+    if (!items.length) { out.innerHTML = '<div class="warnbox" style="margin-top:10px">作品を読み取れませんでした。Amazonのリンクと「○位」を貼ってください。</div>'; return; }
+    // 同じ作品が2回貼られたら後の方を使う
+    const seen = new Map();
+    items.forEach((it,i)=>{ it.key = it.asin || ('manual-' + (it.title || i)); seen.set(it.key, it); });
+    const uniq = [...seen.values()];
+    uniq.forEach(it=>{
+      it.why = it.rank == null ? '順位なし'
+        : it.rank > 1000 ? '1000位より下'
+        : (it.vol != null && (it.vol < 1 || it.vol > 10)) ? '11巻以上'
+        : !it.title ? '題名不明' : '';
+    });
+    const ok = uniq.filter(it=>!it.why).sort((a,b)=>a.rank-b.rank);
+    const top = ok.slice(0,5);
+    const enough = ok.length >= 3;
+    const row = (it) => {
+      const n = top.indexOf(it);
+      const st = it.why ? `<span class="badge" style="background:#94a3b8">対象外: ${it.why}</span>`
+        : !enough ? '<span class="badge">1000位以内</span>'
+        : n >= 0 ? `<span class="badge">投稿 ${CIRCLED[n]}</span>`
+        : '<span class="badge" style="background:#94a3b8">6番目以降</span>';
+      return `<div class="prow"><span class="r">${it.rank!=null?it.rank+'位':'—'}</span><span class="t">${escapeHtml(it.title||'（題名を読み取れませんでした）')}</span>${st}</div>`;
+    };
+    const list = `<div class="pool" style="margin-top:10px">${[...ok, ...uniq.filter(it=>it.why)].map(row).join('')}</div>`;
+    if (!enough) {
+      // 前に作った投稿文が残らないように、選出を空にする
+      MANUAL = []; saveManual(); SEL = []; save(); render();
+      out.innerHTML = `<div class="warnbox" style="margin-top:10px">1000位以内（1〜10巻）は <b>${ok.length}作品</b> です。3作品に満たないので、<b>今日は投稿なし</b>です。</div>` + list;
+      return;
+    }
+    MANUAL = ok.map(it=>({
+      asin: it.key, タイトル: it.title, 巻数: it.vol, 順位: it.rank,
+      amazonUrl: it.asin ? `https://www.amazon.co.jp/dp/${it.asin}` : null,
+      手動: true, 検索URL: xSearchUrl(it.base || it.title, it.vol),
+    }));
+    saveManual();
+    SEL = top.map(it=>it.key); save();
+    render();
+    out.innerHTML = `<div class="note" style="margin-top:10px">1000位以内（1〜10巻）の <b>${ok.length}作品</b> から、上位${top.length}作の投稿文を作りました。下のカードを確認してください。題名の記号（「～」など）はリンクから復元できないので、必要ならカードの本文を直してください。</div>` + list;
+    document.getElementById('list').scrollIntoView({ behavior: 'smooth' });
   };
 }
 
